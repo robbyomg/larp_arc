@@ -195,7 +195,7 @@ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 /// each generates to one of the title's, or why it is not there.
 /// (`crate::mfg::effective_max_generated` is applied dynamically so late
 /// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
-static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
+static OFFERED: [OnceLock<Result<u32, String>>; 5] = [const { OnceLock::new() }; 5];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -203,7 +203,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+static GAVE_UP: [OnceLock<String>; 5] = [const { OnceLock::new() }; 5];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -867,11 +867,11 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static GENERATED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static FAILED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -881,7 +881,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
-static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static FEATURES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
@@ -2713,7 +2713,7 @@ pub(crate) fn present(
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
-            static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+            static SAID: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
                     "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
