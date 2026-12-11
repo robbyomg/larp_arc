@@ -154,6 +154,8 @@ type SetPresentId = unsafe extern "system" fn(handle: Handle, id: u32) -> i32;
 type SetDescriptorHeap = unsafe extern "system" fn(handle: Handle, heap: *mut c_void, offset: u32) -> i32;
 type GetLastPresentStatus = unsafe extern "system" fn(handle: Handle, status: *mut PresentStatus) -> i32;
 type GetVersion = unsafe extern "system" fn(version: *mut Version) -> i32;
+type SetLatencyReduction = unsafe extern "system" fn(handle: Handle, xell: *mut c_void) -> i32;
+type XellCreate = unsafe extern "system" fn(device: *mut c_void, out: *mut *mut c_void) -> i32;
 
 /// The runtime's entry points.
 struct Api {
@@ -166,6 +168,7 @@ struct Api {
     set_present_id: SetPresentId,
     set_descriptor_heap: SetDescriptorHeap,
     last_status: GetLastPresentStatus,
+    set_latency_reduction: SetLatencyReduction,
     version: String,
 }
 
@@ -178,8 +181,8 @@ fn api() -> Result<&'static Api, String> {
     }
 }
 
-/// `libxess_fg.dll`: in `LARP_XESS_PATH`'s folder, else beside `larp.exe`.
-fn dll_path() -> Result<String, String> {
+/// `file` (`libxess_fg.dll` or `libxell.dll`): in `LARP_XESS_PATH`'s folder, else beside `larp.exe`.
+fn dll_path(file: &str) -> Result<String, String> {
     let folder = match larp_core::config::env_path("LARP_XESS_PATH").and_then(|p| p.to_str().map(str::to_owned)) {
         Some(folder) => folder,
         None => {
@@ -187,7 +190,7 @@ fn dll_path() -> Result<String, String> {
             exe.parent().ok_or("the executable has no folder")?.display().to_string()
         }
     };
-    Ok(format!(r"{}\libxess_fg.dll", folder.trim_end_matches(['\\', '/'])))
+    Ok(format!(r"{}\{file}", folder.trim_end_matches(['\\', '/'])))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -196,7 +199,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn load() -> Result<Api, String> {
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
-    let path = dll_path()?;
+    let path = dll_path("libxess_fg.dll")?;
     let w = wide(&path);
     // SAFETY: a terminated path; no file handle.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
@@ -227,11 +230,38 @@ fn load() -> Result<Api, String> {
             set_present_id: std::mem::transmute::<usize, SetPresentId>(export(c"xefgSwapChainSetPresentId")?),
             set_descriptor_heap: std::mem::transmute::<usize, SetDescriptorHeap>(export(c"xefgSwapChainD3D12SetDescriptorHeap")?),
             last_status: std::mem::transmute::<usize, GetLastPresentStatus>(export(c"xefgSwapChainGetLastPresentStatus")?),
+            set_latency_reduction: std::mem::transmute::<usize, SetLatencyReduction>(export(c"xefgSwapChainSetLatencyReduction")?),
             version: format!("{}.{}.{}", v.major, v.minor, v.patch),
         }
     };
     tracing::info!(version = %api.version, path = %path, "XeFG: libxess_fg.dll loaded");
     Ok(api)
+}
+
+/// `libxell.dll`'s context maker, loaded at the first ask. Its contexts are
+/// kept for the run: XeFG reads them at each present.
+fn xell_create() -> Result<XellCreate, String> {
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
+    static XELL: OnceLock<Result<usize, String>> = OnceLock::new();
+    let found = XELL.get_or_init(|| {
+        let path = dll_path("libxell.dll")?;
+        let w = wide(&path);
+        // SAFETY: a terminated path; no file handle.
+        let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+        if module.is_null() {
+            return Err(format!("{path} could not be loaded (put libxell.dll beside larp.exe, or set LARP_XESS_PATH)"));
+        }
+        // SAFETY: a loaded module and a terminated name.
+        match unsafe { GetProcAddress(module, c"xellD3D12CreateContext".as_ptr().cast()) } {
+            Some(f) => Ok(f as usize),
+            None => Err(format!("{path} has no xellD3D12CreateContext")),
+        }
+    });
+    match found {
+        // SAFETY: the export's signature, `xell_d3d12.h`.
+        Ok(f) => Ok(unsafe { std::mem::transmute::<usize, XellCreate>(*f) }),
+        Err(why) => Err(why.clone()),
+    }
 }
 
 /// The XeFG session of the run: its swap chain's context, and the
@@ -306,6 +336,20 @@ pub(crate) fn make_swap_chain(
         pipeline_library: std::ptr::null_mut(),
         ui_mode: 0,
     };
+    // The SDK refuses the swap chain without a latency reduction context
+    // (XeLL), which Intel's sample sets before it initialises (`basic_sample.cpp`).
+    let create_xell = xell_create()?;
+    let mut xell: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the host's device and a slot for the context.
+    let result = unsafe { create_xell(device.as_raw(), &mut xell) };
+    if result != SUCCESS || xell.is_null() {
+        return Err(format!("xellD3D12CreateContext returned {result}"));
+    }
+    // SAFETY: the handle and the XeLL context made above, kept for the run.
+    let result = unsafe { (api.set_latency_reduction)(handle, xell) };
+    if result != SUCCESS {
+        return Err(format!("xefgSwapChainSetLatencyReduction returned {result}"));
+    }
     let mut props = Properties::default();
     // SAFETY: the handle, the params and an out structure, alive for the call.
     let result = unsafe { (api.properties)(handle, &params, desc.Width, desc.Height, desc.Format.0, &mut props) };
