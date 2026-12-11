@@ -8129,11 +8129,13 @@ fn hand_back(back: &[Declared]) {
 
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
-    /// mesh shaders need both); logged once.
+    /// mesh shaders need both); logged once. `LARP_NO_MESH_SHADERS=1` says
+    /// no, so mesh pipelines are refused and the title's draws skip them.
     pub(crate) fn mesh_shaders(&self) -> bool {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
-            let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
+            let mesh = !larp_core::switch::on("LARP_NO_MESH_SHADERS")
+                && mesh_shaders_supported(&self.device).unwrap_or(false);
             tracing::info!(supported = mesh, "host device: mesh shaders");
             mesh
         })
