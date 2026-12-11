@@ -23,6 +23,9 @@ use windows::Win32::Graphics::Dxgi::{IDXGIFactory2, IDXGISwapChain3, DXGI_SWAP_C
 use windows::core::{Interface, GUID};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 
+/// `XEFG_SWAPCHAIN_USE_MAX_SUPPORTED_INTERPOLATED_FRAMES`: the device's most.
+const XEFG_USE_MAX_INTERPOLATED: u32 = u32::MAX;
+
 /// `xefg_swapchain_result_t`: success, and the warnings above it.
 const SUCCESS: i32 = 0;
 
@@ -289,16 +292,11 @@ pub(crate) fn make_swap_chain(
     if result != SUCCESS || handle.is_null() {
         return Err(format!("xefgSwapChainD3D12CreateContext returned {result}"));
     }
-    let mut props = Properties::default();
-    // SAFETY: the handle made above and an out structure.
-    let result = unsafe { (api.properties)(handle, std::ptr::null(), desc.Width, desc.Height, desc.Format.0, &mut props) };
-    if result != SUCCESS {
-        return Err(format!("xefgSwapChainD3D12GetProperties returned {result}"));
-    }
+    // The sample passes its init parameters here too (`basic_sample.cpp`); NULL is refused as UNINITIALIZED.
     let params = InitParams {
         application_swap_chain: std::ptr::null_mut(),
         flags: 0,
-        max_interpolated_frames: props.max_interpolations,
+        max_interpolated_frames: XEFG_USE_MAX_INTERPOLATED,
         creation_node_mask: 0,
         visible_node_mask: 0,
         temp_buffer_heap: std::ptr::null_mut(),
@@ -308,6 +306,12 @@ pub(crate) fn make_swap_chain(
         pipeline_library: std::ptr::null_mut(),
         ui_mode: 0,
     };
+    let mut props = Properties::default();
+    // SAFETY: the handle, the params and an out structure, alive for the call.
+    let result = unsafe { (api.properties)(handle, &params, desc.Width, desc.Height, desc.Format.0, &mut props) };
+    if result != SUCCESS {
+        return Err(format!("xefgSwapChainD3D12GetProperties returned {result}"));
+    }
     // SAFETY: the handle, the description and the factory and queue of the
     // host, all alive for the call.
     let result = unsafe {
