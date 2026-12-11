@@ -2378,9 +2378,15 @@ fn switch(
 /// XeFG's frame: tagged for its swap chain, which the title's present goes
 /// to. False: the caller presents the frame as it is.
 fn xefg_frame(shown: &crate::resource::HostTexture, over: &[Over], hudless: Option<ID3D12Resource>) -> bool {
+    let (generator, count) = wanted();
+    let count = if generator == Generator::Xefg { count } else { 0 };
+    crate::xefg::set_frames(count > 0, count);
     let Some(inputs) = held(&SUBMITTED).take() else {
         return false;
     };
+    if count == 0 {
+        return false;
+    }
     // Without the interface where the title's planes are not over the
     // picture (`hudless` above); else the picture as the title presents it.
     let colour = match &hudless {

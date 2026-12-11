@@ -156,6 +156,8 @@ type GetLastPresentStatus = unsafe extern "system" fn(handle: Handle, status: *m
 type GetVersion = unsafe extern "system" fn(version: *mut Version) -> i32;
 type SetLatencyReduction = unsafe extern "system" fn(handle: Handle, xell: *mut c_void) -> i32;
 type XellCreate = unsafe extern "system" fn(device: *mut c_void, out: *mut *mut c_void) -> i32;
+type SetEnabled = unsafe extern "system" fn(handle: Handle, enable: u32) -> i32;
+type SetNumInterpolated = unsafe extern "system" fn(handle: Handle, count: u32) -> i32;
 
 /// The runtime's entry points.
 struct Api {
@@ -169,6 +171,8 @@ struct Api {
     set_descriptor_heap: SetDescriptorHeap,
     last_status: GetLastPresentStatus,
     set_latency_reduction: SetLatencyReduction,
+    set_enabled: SetEnabled,
+    set_num_interpolated: SetNumInterpolated,
     version: String,
 }
 
@@ -231,6 +235,8 @@ fn load() -> Result<Api, String> {
             set_descriptor_heap: std::mem::transmute::<usize, SetDescriptorHeap>(export(c"xefgSwapChainD3D12SetDescriptorHeap")?),
             last_status: std::mem::transmute::<usize, GetLastPresentStatus>(export(c"xefgSwapChainGetLastPresentStatus")?),
             set_latency_reduction: std::mem::transmute::<usize, SetLatencyReduction>(export(c"xefgSwapChainSetLatencyReduction")?),
+            set_enabled: std::mem::transmute::<usize, SetEnabled>(export(c"xefgSwapChainSetEnabled")?),
+            set_num_interpolated: std::mem::transmute::<usize, SetNumInterpolated>(export(c"xefgSwapChainSetNumInterpolatedFrames")?),
             version: format!("{}.{}.{}", v.major, v.minor, v.patch),
         }
     };
@@ -273,6 +279,8 @@ struct Session {
     per_frame: u32,
     increment: u32,
     max_interpolations: u32,
+    /// What XeFG was last told: enabled, and frames to each of the title's.
+    frames: Option<(bool, u32)>,
 }
 
 // SAFETY: the handle is used on the title's present thread, under [`SESSION`].
@@ -398,6 +406,7 @@ pub(crate) fn make_swap_chain(
         per_frame: props.required_descriptors.max(1),
         increment,
         max_interpolations: props.max_interpolations,
+        frames: None,
     });
     LIVE.store(true, Relaxed);
     tracing::info!(
@@ -406,6 +415,31 @@ pub(crate) fn make_swap_chain(
         "XeFG: the window's swap chain is made through XeFG; frames are generated at each present"
     );
     Ok(swap_chain)
+}
+
+/// Turns XeFG's interpolation on or off and sets the frames it makes to each
+/// of the title's. Called when either changes; XeFG's count is not to be set
+/// on every frame (`xefgSwapChainSetNumInterpolatedFrames`).
+pub(crate) fn set_frames(enabled: bool, count: u32) {
+    let Ok(api) = api() else { return };
+    let mut guard = held();
+    let Some(session) = guard.as_mut() else { return };
+    let want = (enabled, count.clamp(1, session.max_interpolations.max(1)));
+    if session.frames == Some(want) {
+        return;
+    }
+    // SAFETY: the session's handle, used under its lock.
+    unsafe {
+        let result = (api.set_num_interpolated)(session.handle, want.1);
+        if result != SUCCESS {
+            tracing::warn!(result, "XeFG: the interpolation count is not set");
+        }
+        let result = (api.set_enabled)(session.handle, u32::from(want.0));
+        if result != SUCCESS {
+            tracing::warn!(result, "XeFG: interpolation is not switched");
+        }
+    }
+    session.frames = Some(want);
 }
 
 /// One present's inputs: the frame's colour without the interface, the
