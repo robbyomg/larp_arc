@@ -342,7 +342,7 @@ fn env_with(
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
-            "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "4" if matches!(s.target, Target::Upscaler | Target::FrameGenerator) => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -442,7 +442,7 @@ fn env_values(s: &Setting) -> String {
     match s.target {
         Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
         Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
-        Target::Upscaler => format!("{}, or 0 to 3", names()),
+        Target::Upscaler => format!("{}, or 0 to 4", names()),
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
@@ -1914,7 +1914,7 @@ mod tests {
         );
         assert_eq!(
             env_values(by_key("upscaler")),
-            "off, dlss, fsr, dittosr, or 0 to 3"
+            "off, dlss, fsr, dittosr, xess, or 0 to 4"
         );
         assert_eq!(own_env(by_key("upscaler_mode"), "perf"), None);
         assert_eq!(own_env(by_key("upscaler"), "dlss3"), None);
