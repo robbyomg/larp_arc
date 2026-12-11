@@ -244,11 +244,28 @@ fn load() -> Result<Api, String> {
     Ok(api)
 }
 
-/// `libxell.dll`'s context maker, loaded at the first ask. Its contexts are
-/// kept for the run: XeFG reads them at each present.
-fn xell_create() -> Result<XellCreate, String> {
+/// `xell_sleep_params_t`: `bLowLatencyMode` is the first bit of the flags.
+#[repr(C)]
+struct SleepParams {
+    minimum_interval_us: u32,
+    flags: u32,
+}
+
+type XellSetSleepMode = unsafe extern "system" fn(context: *mut c_void, params: *const SleepParams) -> i32;
+type XellSleep = unsafe extern "system" fn(context: *mut c_void, frame: u32) -> i32;
+
+/// `libxell.dll`'s entry points, loaded at the first ask.
+struct XellApi {
+    create: XellCreate,
+    set_sleep_mode: XellSetSleepMode,
+    sleep: XellSleep,
+}
+
+/// `libxell.dll`, loaded once. Its contexts are kept for the run: XeFG reads
+/// them at each present.
+fn load_xell() -> Result<&'static XellApi, String> {
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
-    static XELL: OnceLock<Result<usize, String>> = OnceLock::new();
+    static XELL: OnceLock<Result<XellApi, String>> = OnceLock::new();
     let found = XELL.get_or_init(|| {
         let path = dll_path("libxell.dll")?;
         let w = wide(&path);
@@ -257,17 +274,23 @@ fn xell_create() -> Result<XellCreate, String> {
         if module.is_null() {
             return Err(format!("{path} could not be loaded (put libxell.dll beside larp.exe, or set LARP_XESS_PATH)"));
         }
-        // SAFETY: a loaded module and a terminated name.
-        match unsafe { GetProcAddress(module, c"xellD3D12CreateContext".as_ptr().cast()) } {
-            Some(f) => Ok(f as usize),
-            None => Err(format!("{path} has no xellD3D12CreateContext")),
+        let export = |name: &CStr| -> Result<usize, String> {
+            // SAFETY: a loaded module and a terminated name.
+            match unsafe { GetProcAddress(module, name.as_ptr().cast()) } {
+                Some(f) => Ok(f as usize),
+                None => Err(format!("{path} has no {}", name.to_string_lossy())),
+            }
+        };
+        // SAFETY (all transmutes): the SDK's signatures, `xell.h` and `xell_d3d12.h`.
+        unsafe {
+            Ok(XellApi {
+                create: std::mem::transmute::<usize, XellCreate>(export(c"xellD3D12CreateContext")?),
+                set_sleep_mode: std::mem::transmute::<usize, XellSetSleepMode>(export(c"xellSetSleepMode")?),
+                sleep: std::mem::transmute::<usize, XellSleep>(export(c"xellSleep")?),
+            })
         }
     });
-    match found {
-        // SAFETY: the export's signature, `xell_d3d12.h`.
-        Ok(f) => Ok(unsafe { std::mem::transmute::<usize, XellCreate>(*f) }),
-        Err(why) => Err(why.clone()),
-    }
+    found.as_ref().map_err(|why| why.clone())
 }
 
 /// The XeFG session of the run: its swap chain's context, and the
@@ -281,6 +304,8 @@ struct Session {
     max_interpolations: u32,
     /// What XeFG was last told: enabled, and frames to each of the title's.
     frames: Option<(bool, u32)>,
+    /// The XeLL context of the swap chain (`load_xell`).
+    xell: *mut c_void,
 }
 
 // SAFETY: the handle is used on the title's present thread, under [`SESSION`].
@@ -346,10 +371,10 @@ pub(crate) fn make_swap_chain(
     };
     // The SDK refuses the swap chain without a latency reduction context
     // (XeLL), which Intel's sample sets before it initialises (`basic_sample.cpp`).
-    let create_xell = xell_create()?;
+    let xell_api = load_xell()?;
     let mut xell: *mut c_void = std::ptr::null_mut();
     // SAFETY: the host's device and a slot for the context.
-    let result = unsafe { create_xell(device.as_raw(), &mut xell) };
+    let result = unsafe { (xell_api.create)(device.as_raw(), &mut xell) };
     if result != SUCCESS || xell.is_null() {
         return Err(format!("xellD3D12CreateContext returned {result}"));
     }
@@ -357,6 +382,14 @@ pub(crate) fn make_swap_chain(
     let result = unsafe { (api.set_latency_reduction)(handle, xell) };
     if result != SUCCESS {
         return Err(format!("xefgSwapChainSetLatencyReduction returned {result}"));
+    }
+    // Low-latency sleep, as Intel's sample sets it (`basic_sample.cpp`); XeFG
+    // refuses to be enabled without it.
+    let sleep = SleepParams { minimum_interval_us: 0, flags: 1 };
+    // SAFETY: the XeLL context made above and the parameters, alive for the call.
+    let result = unsafe { (xell_api.set_sleep_mode)(xell, &sleep) };
+    if result != SUCCESS {
+        tracing::warn!(result, "XeLL: the low-latency sleep mode is not set");
     }
     let mut props = Properties::default();
     // SAFETY: the handle, the params and an out structure, alive for the call.
@@ -407,6 +440,7 @@ pub(crate) fn make_swap_chain(
         increment,
         max_interpolations: props.max_interpolations,
         frames: None,
+        xell,
     });
     LIVE.store(true, Relaxed);
     tracing::info!(
@@ -440,6 +474,25 @@ pub(crate) fn set_frames(enabled: bool, count: u32) {
         }
     }
     session.frames = Some(want);
+}
+
+/// XeLL's sleep at the start of a frame (`xellSleep`), called on each present
+/// while XeFG is on.
+pub(crate) fn sleep(frame: u32) {
+    let Ok(xell_api) = load_xell() else { return };
+    let guard = held();
+    let Some(session) = guard.as_ref() else { return };
+    if session.xell.is_null() {
+        return;
+    }
+    // SAFETY: the XeLL context made for this swap chain, kept for the run.
+    let result = unsafe { (xell_api.sleep)(session.xell, frame) };
+    if result != SUCCESS {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(result, "XeLL: the frame sleep failed (said once)");
+        }
+    }
 }
 
 /// One present's inputs: the frame's colour without the interface, the

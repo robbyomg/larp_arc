@@ -2441,6 +2441,7 @@ pub(crate) fn present(
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     if crate::xefg::live() {
+        crate::xefg::sleep(crate::frame::current() as u32);
         return xefg_frame(shown, over, hudless);
     }
     let target = wanted();
