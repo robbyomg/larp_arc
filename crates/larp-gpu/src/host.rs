@@ -18193,12 +18193,28 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            // XeFG, chosen at start, makes the window's swap chain: the
+            // title's presents go to it (`crate::xefg`).
+            let xefg = if crate::xefg::selected() {
+                match crate::xefg::make_swap_chain(&factory, hwnd, &desc, &self.queues[crate::queues::GRAPHICS]) {
+                    Ok(swap_chain) => Some(swap_chain),
+                    Err(why) => {
+                        tracing::error!(why = %why, "XeFG: the window's swap chain is not made through it; XeFG frame generation is not there this run");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let swap_chain = match xefg {
+                Some(swap_chain) => swap_chain,
+                None => {
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
-            let swap_chain = match proxied {
+            match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
@@ -18212,6 +18228,8 @@ impl Host {
                 None => factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
+            }
+            },
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen

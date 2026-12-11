@@ -138,10 +138,16 @@ pub enum Generator {
     Mvfg,
     /// DittoSR's, through its runtime, on the same path as AMD's.
     Ditto,
+    /// Intel's XeFG, through its own swap chain (`crate::xefg`): chosen at
+    /// start, and presents the frames itself.
+    Xefg,
 }
 
+/// The number the settings give XeFG (`LARP_FRAME_GENERATOR=xefg` or `5`).
+pub(crate) const XEFG_NUMBER: u32 = 5;
+
 impl Generator {
-    const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
+    const ALL: [Generator; 5] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto, Generator::Xefg];
 
     fn index(self) -> usize {
         self as usize
@@ -153,6 +159,7 @@ impl Generator {
             Generator::Fsr => "FSR",
             Generator::Mvfg => "MVFG",
             Generator::Ditto => "DittoSR",
+            Generator::Xefg => "XeFG",
         }
     }
 
@@ -164,6 +171,7 @@ impl Generator {
             Generator::Fsr => "layer: FSR frame generation",
             Generator::Mvfg => "layer: MVFG frame generation",
             Generator::Ditto => "layer: DittoSR frame generation",
+            Generator::Xefg => "layer: XeFG frame generation",
         }
     }
 
@@ -213,7 +221,7 @@ fn not_prepared(generator: Generator) -> String {
         Generator::Dlss => Some(crate::dlss::DLSS),
         Generator::Fsr => Some(crate::dlss::FSR),
         Generator::Ditto => Some(crate::dlss::DITTO),
-        Generator::Mvfg => None,
+        Generator::Mvfg | Generator::Xefg => None,
     };
     no_upscaler(upscaler.and_then(crate::dlss::why_missing))
 }
@@ -228,6 +236,9 @@ fn no_upscaler(runtime: Option<&str>) -> String {
 
 /// `generator` can generate in this run.
 fn can(generator: Generator) -> bool {
+    if generator == Generator::Xefg {
+        return offered_by(generator).is_ok();
+    }
     GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
 }
 
@@ -236,6 +247,16 @@ fn can(generator: Generator) -> bool {
 fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
+    }
+    if generator == Generator::Xefg {
+        // Its swap chain is made at start, so it is not offered by [`prepare`].
+        return crate::xefg::most_generated().ok_or_else(|| {
+            if crate::xefg::selected() {
+                "its swap chain is not made (see the log: libxess_fg.dll or its context)".to_owned()
+            } else {
+                "chosen at start with LARP_FRAME_GENERATOR=xefg (or 5), not in this run".to_owned()
+            }
+        });
     }
     let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(not_prepared(generator)))?;
     Ok(match generator {
@@ -252,6 +273,7 @@ fn chosen() -> Generator {
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
+        5 => Generator::Xefg,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
@@ -286,13 +308,23 @@ pub fn ask(count: u32) -> u32 {
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
+    // With XeFG's swap chain made, the frames are its; the layer's other
+    // generators cannot take them over.
+    if crate::xefg::live() && which != Some(XEFG_NUMBER) {
+        return;
+    }
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=5)) => n,
             _ => 0,
         },
         Relaxed,
     );
+}
+
+/// The generator asked for as the settings gave it (`XEFG_NUMBER` for XeFG).
+pub(crate) fn asked_generator() -> u32 {
+    ASKED_GENERATOR.load(Relaxed)
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -323,6 +355,7 @@ pub fn status() -> String {
             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
             Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
+            Generator::Xefg => larp_core::i18n::format("status.fg_xefg_active", &[&count, &(count + 1)]),
         }
     };
     if asked > most {
@@ -415,6 +448,7 @@ pub fn prepare() -> Vec<String> {
             Generator::Fsr => available_fsr(),
             Generator::Mvfg => available_mvfg(),
             Generator::Ditto => available_ditto(),
+            Generator::Xefg => Err(String::new()),
         });
         let found = offered_by(generator);
         let name = generator.name();
@@ -423,7 +457,7 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss | Generator::Mvfg | Generator::Ditto => String::new(),
+                    Generator::Dlss | Generator::Mvfg | Generator::Ditto | Generator::Xefg => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -1868,6 +1902,9 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 None
             }
         },
+        // XeFG's frames are generated by its swap chain (`crate::xefg`), not
+        // by a feature of ours.
+        Generator::Xefg => None,
     };
     memory("right after the frame generation feature is made");
     let of = of?;
@@ -2338,6 +2375,43 @@ fn switch(
     wanted
 }
 
+/// XeFG's frame: tagged for its swap chain, which the title's present goes
+/// to. False: the caller presents the frame as it is.
+fn xefg_frame(shown: &crate::resource::HostTexture, over: &[Over], hudless: Option<ID3D12Resource>) -> bool {
+    let Some(inputs) = held(&SUBMITTED).take() else {
+        return false;
+    };
+    // Without the interface where the title's planes are not over the
+    // picture (`hudless` above); else the picture as the title presents it.
+    let colour = match &hudless {
+        Some(hudless) if over.is_empty() => hudless,
+        _ => &shown.texture,
+    };
+    let constants = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)).map(|view| {
+        let flat = |m: &M4| {
+            let s = single(m);
+            std::array::from_fn(|i| s[i / 4][i % 4])
+        };
+        crate::xefg::FrameConstants {
+            view: flat(&view.from_world),
+            projection: flat(&view.to_clip),
+            jitter: inputs.jitter,
+            motion_vector_scale: inputs.vectors_scale,
+            reset: u32::from(inputs.reset),
+            // The title's frame time is not in the dispatch the layer keeps
+            // (`crate::dlss`); XeFG's pacing then takes none.
+            frame_render_ms: 0.0,
+        }
+    });
+    crate::xefg::tag(&crate::xefg::Frame {
+        colour,
+        depth: &inputs.copies.depth,
+        vectors: &inputs.copies.vectors,
+        constants,
+    });
+    false
+}
+
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
@@ -2360,6 +2434,9 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    if crate::xefg::live() {
+        return xefg_frame(shown, over, hudless);
+    }
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -2439,7 +2516,7 @@ pub(crate) fn present(
         picture,
         render: inputs.render,
         flags: match generator {
-            Generator::Dlss | Generator::Mvfg => 0,
+            Generator::Dlss | Generator::Mvfg | Generator::Xefg => 0,
             Generator::Fsr | Generator::Ditto => {
                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
             }
